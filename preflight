@@ -1,0 +1,392 @@
+#!/usr/bin/env bash
+# Checks that this computer is ready for the exercise, before your clock starts.
+# Safe to run as often as you like. It sends no results anywhere: it only contacts GitHub
+# and the public registries that the images in images.txt come from.
+#
+# Usage: ./preflight [--ignore-c-drive]
+#   --ignore-c-drive   Windows only: WSL and Docker are stored on another drive
+set -u
+
+here=$(CDPATH="" cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+images_file=$here/images.txt
+test_image=alpine:3.22
+
+wsl_integration="Install Docker Desktop for Windows, start it, and turn on this distribution under Settings > Resources > WSL integration."
+
+free_gb=16        # free disk space to start with, downloads included
+free_after_gb=10  # what must still be free once everything is downloaded
+memory_gb=8
+slowest_download=1200  # seconds for one image
+
+tell_us="reply to your invitation and tell us"
+fixes=()
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/preflight.XXXXXX") || exit 1
+trap 'rm -rf "$tmp"' EXIT
+child=
+exec 3>&1  # Ctrl-C can arrive while output is redirected, so keep the real one.
+trap 'exec >&3; [ -n "$child" ] && kill -- "-$child" 2>/dev/null; echo; echo "Stopped. Run ./preflight again when you like."; exit 130' INT TERM HUP
+
+ok() { printf '  ok   %s\n' "$1"; }
+bad() { printf '  FIX  %s\n' "$1"; fixes+=("$2"); }
+
+# limited SECONDS COMMAND...: runs a command, and stops it if it takes too long.
+# With set -m, the command gets its own process group. So the programs that it starts are stopped too.
+limited() {
+    local ticks=$(($1 * 5)) status
+    shift
+    set -m
+    "$@" </dev/null 3>&- &
+    child=$!
+    set +m
+    while kill -0 "$child" 2>/dev/null; do
+        if [ "$ticks" -le 0 ]; then
+            kill -- "-$child" 2>/dev/null
+            sleep 1
+            kill -9 -- "-$child" 2>/dev/null
+            wait "$child" 2>/dev/null
+            child=
+            return 124
+        fi
+        ticks=$((ticks - 1))
+        sleep 0.2
+    done
+    wait "$child"
+    status=$?
+    child=
+    return "$status"
+}
+
+# docker_said PATTERN: whether Docker's error matches. Its warnings are about something else.
+docker_said() { grep -v '^WARNING:' "$tmp/error" | grep -qi "$1"; }
+
+# What Docker said went wrong. Warnings can come before it, and a line about --help after it.
+reason() { awk 'NF && !/^WARNING:/ { sub(/^docker: /, ""); print substr($0, 1, 200); exit }' "$tmp/error"; }
+
+# Free kilobytes, read from `df -Pk`. Names can contain spaces, so find the "83%" column.
+free_kb() { awk 'NR == 2 { for (i = 2; i <= NF; i++) if ($i ~ /^[0-9]+%$/) { print $(i - 1); exit } }'; }
+
+# On a Mac without the developer tools, git and make exist but only open an install window. Never run those.
+opens_window() { [ "$system" = mac ] && [ "$(command -v "$1")" = "/usr/bin/$1" ] && ! xcode-select -p >/dev/null 2>&1; }
+
+has() {
+    command -v "$1" >/dev/null 2>&1 && ! opens_window "$1" && "$1" --version >/dev/null 2>&1
+}
+
+finish() {
+    echo
+    if [ "${#fixes[@]}" -eq 0 ]; then
+        echo "You're ready."
+        exit 0
+    fi
+    echo "Not ready yet. To fix:"
+    local n=0 fix
+    for fix in "${fixes[@]}"; do
+        n=$((n + 1))
+        echo "  $n. $fix"
+    done
+    echo
+    echo "Then run ./preflight again. If you can't fix something, $tell_us."
+    exit 1
+}
+
+check_computer() {
+    case $(uname -s) in
+        Darwin) system=mac ;;
+        Linux)
+            system=linux
+            case $(uname -r) in
+                *WSL2* | *microsoft-standard*) system=wsl ;;
+                *Microsoft*)
+                    bad "Windows: this is WSL 1" \
+                        "Change to WSL 2. In PowerShell: wsl --set-version <your distribution> 2"
+                    system=wsl ;;
+            esac ;;
+        *)
+            system=other
+            bad "System: $(uname -s) isn't supported" \
+                "On Windows, install WSL 2 (in PowerShell: wsl --install) and run this inside it." ;;
+    esac
+    [ "$system" = other ] && finish
+
+    local chip
+    chip=$(uname -m)
+    if [ "$system" = mac ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" = 1 ]; then
+        chip=arm64
+    fi
+    case $chip in
+        arm64 | aarch64) ok "Chip: ARM, 64-bit (includes Apple chips)" ;;
+        x86_64 | amd64) ok "Chip: Intel or AMD, 64-bit" ;;
+        *) bad "Chip: $chip isn't supported" \
+            "This needs a 64-bit Intel, AMD, Apple or ARM chip. Please $tell_us." ;;
+    esac
+}
+
+check_tools() {
+    local tool install
+    for tool in git make; do
+        case $system in
+            mac) install="xcode-select --install" ;;
+            *) install="sudo apt update && sudo apt install $tool (or your system's equivalent)" ;;
+        esac
+        if has "$tool"; then
+            ok "$tool"
+        elif [ "$system" = mac ] && ! opens_window "$tool" && "$tool" --version 2>&1 | grep -qi 'license'; then
+            bad "$tool is waiting for you to accept the Xcode license" "Read and accept it: sudo xcodebuild -license"
+        else
+            bad "$tool is missing or doesn't work" "Install $tool: $install"
+        fi
+    done
+}
+
+check_disk() { # check_disk WHERE FREE_KB NEEDED_GB FIX
+    if [ -z "$2" ]; then
+        bad "Disk: couldn't read the free space ($1)" "Check that $3 GB is free ($1)."
+    elif [ "$2" -lt $(($3 * 1024 * 1024)) ]; then
+        bad "Disk: $(($2 / 1024 / 1024)) GB free ($1), $3 GB needed" "$4"
+    else
+        ok "Disk: $(($2 / 1024 / 1024)) GB free ($1)"
+    fi
+}
+
+check_docker() {
+    docker_works=no
+    if ! command -v docker >/dev/null 2>&1; then
+        case $system in
+            linux) bad "Docker is missing" \
+                "Install Docker Engine with the Compose plugin: https://docs.docker.com/engine/install/" ;;
+            wsl) bad "Docker is missing" \
+                "$wsl_integration" ;;
+            *) bad "Docker is missing" \
+                "Install Docker Desktop (https://docs.docker.com/desktop/), or OrbStack." ;;
+        esac
+        return
+    fi
+
+    local memory=0
+    limited 20 docker info --format '{{.MemTotal}}' >"$tmp/memory" 2>"$tmp/error" && memory=$(cat "$tmp/memory")
+    case $memory in "" | 0 | *[!0-9]*)
+        if [ "$system" = wsl ] && ! limited 10 docker --version >/dev/null 2>&1; then
+            # Without the integration, docker is only a stub that says it can't be found.
+            bad "Docker isn't connected to this WSL distribution" "$wsl_integration"
+        elif [ "$system" != mac ] && docker_said 'permission denied'; then
+            bad "Docker: you don't have permission to use it" \
+                "Run: sudo usermod -aG docker \$USER, then log out and back in."
+        else
+            local problem="Docker isn't running"
+            # Another reason, for example from a tool that stands in for Docker, is worth showing.
+            [ -n "$(reason)" ] && ! docker_said 'connect' && problem="Docker doesn't work: $(reason)"
+            case $system in
+                linux) bad "$problem" \
+                    "Start Docker: sudo systemctl start docker. If you use Docker Desktop, open its app instead." ;;
+                wsl) bad "$problem" \
+                    "Start Docker: open the Docker Desktop app in Windows and wait until it says it's running. If you installed Docker Engine inside WSL instead: sudo service docker start" ;;
+                *) bad "$problem" \
+                    "Start Docker: open the Docker Desktop app (or OrbStack) and wait until it says it's running." ;;
+            esac
+        fi
+        return ;;
+    esac
+    docker_works=yes
+    ok "Docker is running"
+
+    local gb=$((memory / 1000 / 1000 / 100 / 10)).$((memory / 1000 / 1000 / 100 % 10))
+    # A computer or a Docker setting of "8 GB" always reports a little less than 8.
+    if [ "$memory" -lt $((memory_gb * 1000 * 1000 * 1000 * 95 / 100)) ]; then
+        local how="Give Docker at least $memory_gb GB: in Docker Desktop, Settings > Resources > Memory. In OrbStack, Settings > System."
+        [ "$system" = wsl ] && how="Give WSL at least $memory_gb GB: set memory=${memory_gb}GB under [wsl2] in %UserProfile%\\.wslconfig, then run wsl --shutdown."
+        [ "$system" = linux ] && how="With Docker Desktop, raise it under Settings > Resources > Memory. Otherwise, this computer has too little memory."
+        bad "Memory for Docker: $gb GB, $memory_gb GB needed" \
+            "$how If it can't spare that much, $tell_us."
+    else
+        ok "Memory for Docker: $gb GB"
+    fi
+
+    limited 10 docker compose version >/dev/null 2>&1
+    local compose=$?
+    if [ "$compose" -eq 0 ]; then
+        ok "Docker Compose"
+    elif [ "$compose" -eq 124 ]; then
+        bad "Docker Compose didn't answer" "Close other heavy programs, restart Docker, then try again."
+    else
+        bad "Docker Compose is missing" \
+            "Install the Compose plugin: https://docs.docker.com/compose/install/ (the older docker-compose command isn't enough)"
+    fi
+}
+
+registry_of() { # The address of the registry that each image comes from. No address means Docker Hub.
+    awk -F/ '{ print (NF > 1 && $1 ~ /[.:]/) ? $1 : "registry-1.docker.io" }'
+}
+
+check_network() {
+    if has git; then
+        # The longest match wins, so this keeps https even if your git settings change GitHub's address to SSH.
+        if GIT_TERMINAL_PROMPT=0 limited 15 git -c url.https://github.com/git/git.insteadOf=https://github.com/git/git \
+            ls-remote https://github.com/git/git HEAD >/dev/null 2>&1; then
+            ok "GitHub"
+        else
+            bad "GitHub can't be reached" \
+                "Check your connection, VPN or proxy: git must reach https://github.com. On a company laptop that blocks it, $tell_us."
+        fi
+    fi
+    command -v curl >/dev/null 2>&1 || return
+    local registry status
+    for registry in $(registry_of <"$tmp/images" | sort -u); do
+        # Registries answer 401 when nobody is signed in, which still proves that they can be reached.
+        status=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 8 "https://$registry/v2/")
+        case $status in
+            200 | 401) ok "Downloads from $registry" ;;
+            *)
+                # Docker can have its own proxy settings, so when it works, its downloads decide.
+                if [ "$docker_works" = yes ]; then
+                    echo "  ?    Couldn't reach $registry directly. The downloads will show whether Docker can."
+                    download_again "$registry"
+                else
+                    bad "Downloads from $registry are blocked" "$(allow "$registry")"
+                fi ;;
+        esac
+    done
+}
+
+# Images that are already here are skipped, which would prove nothing about this registry. So fetch its first one again.
+download_again() { # download_again REGISTRY
+    local image
+    while IFS= read -r image; do
+        [ "$(echo "$image" | registry_of)" = "$1" ] && break
+    done <"$tmp/images"
+    grep -vxF "$image" "$tmp/have" >"$tmp/others"
+    cat "$tmp/others" >"$tmp/have"
+}
+
+allow() {
+    echo "Check your connection, VPN or proxy: Docker must be able to download from https://$1 and the addresses it redirects to. On a company laptop that blocks it, $tell_us."
+}
+
+explain_download() { # explain_download NAME IMAGE: turns Docker's error into a fix.
+    local registry
+    registry=$(echo "$2" | registry_of)
+    if docker_said 'toomanyrequests\|too many requests\|rate limit'; then
+        local wait="Wait an hour, then run ./preflight again, or $tell_us."
+        [ "$registry" = registry-1.docker.io ] && wait="Sign in with a free Docker account (docker login), or wait up to 6 hours."
+        bad "$1: the download limit of $registry was reached" "$wait"
+    elif docker_said 'manifest unknown\|no matching manifest\|repository does not exist\|: not found$'; then
+        bad "$1 isn't available: $(reason)" "This is our mistake. Reply to your invitation and include this output."
+    elif [ "$download_status" -eq 124 ]; then
+        bad "$1 stalled" "$(allow "$registry")"
+    elif docker_said 'no space left'; then
+        bad "$1: Docker's disk is full" "Free some space in Docker: docker system df shows what uses it."
+    elif docker_said 'error getting credentials\|docker-credential'; then
+        bad "$1: Docker's saved sign-in is broken" \
+            "Remove the credsStore line from ~/.docker/config.json. An older Docker app probably left it there."
+    elif docker_said ': denied\(:\|$\)\|unauthorized\|incorrect username or password'; then
+        local logout="docker logout $registry"
+        [ "$registry" = registry-1.docker.io ] && logout="docker logout"
+        bad "$1: the registry refused your saved sign-in" "Sign out, because none is needed: $logout. If you weren't signed in, or it still fails, reply to your invitation and include this output."
+    else
+        bad "$1 failed: $(reason)" "$(allow "$registry")"
+    fi
+}
+
+download() { # download IMAGE SECONDS: tries twice, because one dropped connection is common.
+    grep -qxF "$1" "$tmp/have" && return
+    local try
+    for try in 1 2; do
+        limited "$2" docker pull -q "$1" >/dev/null 2>"$tmp/error"
+        download_status=$?
+        [ "$download_status" -eq 0 ] && echo "$1" >>"$tmp/have" && return
+        [ "$download_status" -eq 124 ] || [ "$try" -eq 2 ] && return 1
+        sleep 2
+    done
+}
+
+test_container() {
+    echo "  ...  Testing a small download"
+    if ! download "$test_image" 120; then
+        explain_download "Test download" "$test_image"
+        return
+    fi
+    # A container that was stopped before it started stays behind, so remove those of earlier runs.
+    limited 20 docker container prune -f --filter label=setup-check >/dev/null 2>&1
+    limited 60 docker run --rm --label setup-check --network none "$test_image" df -Pk / >"$tmp/df" 2>"$tmp/error"
+    case $? in
+        0) ;;
+        124)
+            bad "A test container didn't start within a minute" \
+                "Close other heavy programs, restart Docker, then try again."
+            return ;;
+        *)
+            bad "A test container didn't start: $(reason)" \
+                "Restart Docker. If that doesn't help, update it to the latest version."
+            return ;;
+    esac
+    ok "A test container ran"
+    check_disk "inside Docker" "$(free_kb <"$tmp/df")" "$needed_gb" \
+        "Free some of Docker's space (docker system df shows what uses it). With Docker Desktop, you can also raise the limit under Settings > Resources."
+}
+
+download_all() {
+    local total n=0 image
+    total=$(wc -l <"$tmp/images" | tr -d ' ')
+    echo
+    echo "Downloading $total shared images. The first time can take several minutes."
+    while IFS= read -r image; do
+        n=$((n + 1))
+        if download "$image" "$slowest_download"; then
+            ok "Image $n of $total"
+        else
+            explain_download "Image $n of $total" "$image"
+            return
+        fi
+    done <"$tmp/images"
+}
+
+case "$*" in
+    "") ignore_c=no ;;
+    --ignore-c-drive) ignore_c=yes ;;
+    *)
+        echo "Usage: ./preflight [--ignore-c-drive]"
+        exit 2 ;;
+esac
+
+# Docker lists an image that is pinned to a digest without its tag, so leave that tag out here too.
+if ! sed -e 's/#.*//' -e 's/[[:space:]]//g' -e 's/:[^:@/]*@/@/' "$images_file" 2>/dev/null | grep . >"$tmp/images"; then
+    echo "images.txt is missing or empty. Download the setup check again."
+    exit 1
+fi
+
+echo "Checking your computer. Nothing is sent to us."
+echo
+check_computer
+check_tools
+check_docker
+
+# Images that are already here no longer need room.
+needed_gb=$free_gb
+if [ "$docker_works" = yes ]; then
+    if limited 30 docker image ls --digests --format '{{.Repository}}:{{.Tag}}\n{{.Repository}}@{{.Digest}}' >"$tmp/have" 2>"$tmp/error"; then
+        total=$(wc -l <"$tmp/images")
+        missing=$(awk 'FILENAME == ARGV[1] { have[$0]; next } !($0 in have)' "$tmp/have" "$tmp/images" | wc -l)
+        needed_gb=$((free_after_gb + ((free_gb - free_after_gb) * missing + total - 1) / total))
+    else
+        bad "Docker stopped answering" "Restart Docker, then try again."
+    fi
+fi
+free_some="Free some disk space until at least $needed_gb GB is free, or $tell_us."
+check_disk "your home folder" "$(df -Pk "$HOME" 2>/dev/null | free_kb)" "$needed_gb" "$free_some"
+if [ "$system" = wsl ]; then
+    # The disks inside WSL claim up to 1 TB, however full the real drive is.
+    windows_kb=$(df -Pk /mnt/c 2>/dev/null | free_kb)
+    if [ "$ignore_c" = yes ]; then
+        echo "  ?    Disk: not checking C:. Make sure that $needed_gb GB is free on the drive that holds WSL and Docker."
+    elif [ -n "$windows_kb" ]; then
+        check_disk "your Windows C: drive" "$windows_kb" "$needed_gb" \
+            "On C: in Windows: $free_some If WSL and Docker are stored on another drive, run ./preflight --ignore-c-drive instead."
+    else
+        echo "  ?    Disk: can't see your Windows C: drive from here. Make sure that $needed_gb GB is free on it."
+    fi
+fi
+check_network
+
+# Downloading is slow, so do it only when the rest is right.
+[ "${#fixes[@]}" -eq 0 ] && test_container
+[ "${#fixes[@]}" -eq 0 ] && download_all
+finish

@@ -1,0 +1,2 @@
+# Windows line endings would stop the script from running in WSL.
+* text eol=lf
