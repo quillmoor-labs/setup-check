@@ -18,7 +18,7 @@ free_after_gb=10  # what must still be free once everything is downloaded
 memory_gb=8
 slowest_download=1200  # seconds for one image
 
-tell_us="reply to your invitation and tell us"
+tell_us="tell your recruiter"
 fixes=()
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/preflight.XXXXXX") || exit 1
 trap 'rm -rf "$tmp"' EXIT
@@ -269,7 +269,7 @@ explain_download() { # explain_download NAME IMAGE: turns Docker's error into a 
         [ "$registry" = registry-1.docker.io ] && wait="Sign in with a free Docker account (docker login), or wait up to 6 hours."
         bad "$1: the download limit of $registry was reached" "$wait"
     elif docker_said 'manifest unknown\|no matching manifest\|repository does not exist\|: not found$'; then
-        bad "$1 isn't available: $(reason)" "This is our mistake. Reply to your invitation and include this output."
+        bad "$1 isn't available: $(reason)" "This is our mistake. Tell your recruiter, and include this output."
     elif [ "$download_status" -eq 124 ]; then
         bad "$1 stalled" "$(allow "$registry")"
     elif docker_said 'no space left'; then
@@ -280,7 +280,7 @@ explain_download() { # explain_download NAME IMAGE: turns Docker's error into a 
     elif docker_said ': denied\(:\|$\)\|unauthorized\|incorrect username or password'; then
         local logout="docker logout $registry"
         [ "$registry" = registry-1.docker.io ] && logout="docker logout"
-        bad "$1: the registry refused your saved sign-in" "Sign out, because none is needed: $logout. If you weren't signed in, or it still fails, reply to your invitation and include this output."
+        bad "$1: the registry refused your saved sign-in" "Sign out, because none is needed: $logout. If you weren't signed in, or it still fails, tell your recruiter, and include this output."
     else
         bad "$1 failed: $(reason)" "$(allow "$registry")"
     fi

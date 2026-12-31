@@ -21,8 +21,8 @@ It sends no results to us or to anyone else. It's a short script, so read it fir
 
 ## If your laptop is too small
 
-If your laptop doesn't have enough memory or disk space, or your employer blocks the downloads, reply to your invitation and tell us before you start. Your clock isn't running yet, and it doesn't count against you.
+If your laptop doesn't have enough memory or disk space, or your employer blocks the downloads, tell your recruiter before you start. Your clock isn't running yet, and it doesn't count against you.
 
 ## Still stuck?
 
-Reply to your invitation and include what the check printed. Setup problems never count against you.
+Tell your recruiter, and include what the check printed. Setup problems never count against you.
